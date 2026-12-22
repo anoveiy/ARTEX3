@@ -716,7 +716,11 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 		// deterministic precondition -> next-hop leads derived from verified capabilities,
 		// confirmed findings, observed surfaces, and credential metadata (no passwords).
 		credsMeta, _ := out["task_credentials"].([]map[string]any)
-		chains := perceiveUnlockedChains(factNodes, vulnNodes, activeIntents, credsMeta, chainHistory{intents: all, yieldsOf: yieldsOf})
+		chainFacts := factNodes
+		if factTruncated {
+			chainFacts = t.withOlderCapabilities(factNodes)
+		}
+		chains := perceiveUnlockedChains(chainFacts, vulnNodes, activeIntents, credsMeta, chainHistory{intents: all, yieldsOf: yieldsOf})
 		if len(chains) > 0 {
 			out["unlocked_chains"] = chains
 		}
@@ -831,28 +835,14 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 	// Direct source tasks are a live, read-only blackboard view. Keep their
 	// summaries in a separate field so their intents never enter this task's
 	// frontier or get mistaken for locally claimable work.
-	if heldCap, reqCap, closedCap := t.capabilityOverview(); len(heldCap) > 0 || len(reqCap) > 0 || len(closedCap) > 0 {
-		if len(heldCap) > 0 {
-			out["capabilities_held"] = heldCap
-		}
-		if len(reqCap) > 0 {
-			out["capabilities_required"] = reqCap
-		}
-		if len(closedCap) > 0 {
-			out["capabilities_closed"] = closedCap
-		}
-	}
-	if gcs := t.gateConstantOverview(); len(gcs) > 0 {
-		out["gate_constants"] = gcs
-	}
-	if openHyp, closedHyp := t.hypothesisOverview(); len(openHyp) > 0 || len(closedHyp) > 0 {
-		if len(openHyp) > 0 {
-			out["open_hypotheses"] = openHyp
-		}
-		if len(closedHyp) > 0 {
-			out["closed_hypotheses"] = closedHyp
-		}
-	}
+	heldCap, reqCap, closedCap := t.capabilityOverview()
+	putLedger(out, "capabilities_held", heldCap)
+	putLedger(out, "capabilities_required", reqCap)
+	putLedger(out, "capabilities_closed", closedCap)
+	putLedger(out, "gate_constants", t.gateConstantOverview())
+	openHyp, closedHyp := t.hypothesisOverview()
+	putLedger(out, "open_hypotheses", openHyp)
+	putLedger(out, "closed_hypotheses", closedHyp)
 	out["related_tasks"] = t.relatedTaskOverviews()
 	// coverage: a rough reference for asset test coverage — among the assets inside
 	// the scope (task_scope), the share touched by facts + by_type (total/tested per
@@ -1705,7 +1695,7 @@ func normalizeOperatorMatchText(s string) string {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met: links the evidence node to the goal node and marks the goal met. Evidence must belong to this task (facts or findings from linked tasks cannot close this task's goals). A finding closes a goal ONLY when it has at least one server-verified bound traffic_ref whose host matches the finding's asset (recomputed from current bindings, so a later bind_finding_traffic counts); an unbound finding stays recorded and visible but cannot close a goal. Non-HTTP goals (TCP, DNS, cloud without packets) can close with an observed task-scoped tool_output fact tied to a recorded tool_result activity in this task, or an observed operator_input fact that quotes a human message in this task. Facts with missing, unverified, or legacy provenance fail closed. A finding whose triage status is false_positive, duplicate, or ignored is refused. Any other evidence is refused and the goal stays open. A goal the operator has waived (abandoned) is already settled and cannot be proven met.",
+	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met: links the evidence node to the goal node and marks the goal met. Evidence must belong to this task (facts or findings from linked tasks cannot close this task's goals). A finding closes a goal ONLY when it has at least one server-verified bound traffic_ref whose host matches the finding's asset (recomputed from current bindings, so traffic bound asynchronously by the reporter agent or attached on a later report_finding call counts); an unbound finding stays recorded and visible but cannot close a goal. Non-HTTP goals (TCP, DNS, cloud without packets) can close with an observed task-scoped tool_output fact tied to a recorded tool_result activity in this task, or an observed operator_input fact that quotes a human message in this task. Facts with missing, unverified, or legacy provenance fail closed. A finding whose triage status is false_positive, duplicate, or ignored is refused. Any other evidence is refused and the goal stays open. A goal the operator has waived (abandoned) is already settled and cannot be proven met.",
 		obj(map[string]any{
 			"goal_id":     idp("goal node id"),
 			"evidence_id": idp("id of the finding/fact node that proves it"),
@@ -1906,7 +1896,7 @@ func (t *ToolSet) validateGoalEvidenceNode(ctx context.Context, goal int64, evid
 			return fmt.Sprintf("prove_goal refused (fail-closed): finding %d proof verification unavailable (%v). Goal %d stays open.", ev, err, goal)
 		}
 		if !check.Proven {
-			return fmt.Sprintf("prove_goal refused: finding %d cannot close goal %d (%s). The finding remains recorded and visible; bind at least one verified traffic_ref matching the finding's asset via bind_finding_traffic, or for non-HTTP goals prove with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message. Goal %d stays open.", ev, goal, check.Reason, goal)
+			return fmt.Sprintf("prove_goal refused: finding %d cannot close goal %d (%s). The finding remains recorded and visible; wait for the reporter agent to bind verified traffic (check get_finding_traffic) or attach verified traffic_refs via report_finding on the same finding (do not search for bind_finding_traffic, which is reporter-only, and do not register a duplicate finding). For non-HTTP goals, prove with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message. Goal %d stays open.", ev, goal, check.Reason, goal)
 		}
 	}
 	return ""
@@ -2121,7 +2111,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}{RecordedFinding: recorded, EvidenceStatus: "bound", CapabilityGrants: granted}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
-			result.EvidenceNote = "Finding saved without bound traffic (recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset is bound). Bind verified HTTP traffic via bind_finding_traffic or the findings page; for non-HTTP goals, prove the goal with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message. Do not create the finding again."
+			result.EvidenceNote = "Finding saved without bound traffic (recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset is bound). The reporter agent binds matching HTTP traffic asynchronously (check get_finding_traffic), or traffic can be bound on the findings page; do not call bind_finding_traffic (reporter-only) and do not create the finding again. For non-HTTP goals, prove the goal with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message."
 			if !findingTrafficBindingEnabled() {
 				result.EvidenceNote = "Finding saved without bound traffic. Automatic agent traffic binding is off: this finding remains visible but cannot close a goal unless traffic is bound manually later (or a non-HTTP goal is proven with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message)."
 			}
@@ -2944,7 +2934,17 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 			if err := t.steerWork(id, a.Message); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text(fmt.Sprintf("course-correction instruction injected into the work of intent %d (takes effect at its next step)", id)), nil
+			out := fmt.Sprintf("course-correction instruction injected into the work of intent %d (takes effect at its next step)", id)
+			// The intent now follows these chains too: without this they would be
+			// offered again while it runs, and never close if it ends negative.
+			for _, chain := range chainIDsIn(a.Message) {
+				if err := t.ts.AddSteeredChain(id, chain); err != nil {
+					out += fmt.Sprintf("; chain %s could not be attached to it: %v", chain, err)
+					continue
+				}
+				out += fmt.Sprintf("; it now carries chain %s", chain)
+			}
+			return actool.Text(out), nil
 		})
 }
 
